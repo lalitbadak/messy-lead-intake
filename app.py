@@ -1,18 +1,15 @@
 import os
 
 import psycopg
-from intake import router
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
 
-app = FastAPI()
+from dashboard import router as dashboard_router
+from intake import router as intake_router
 
-app.include_router(router)
+app = FastAPI(title="Messy Lead Intake & Triage")
 
-
-@app.get("/", response_class=HTMLResponse)
-def home():
-    return "<h1>Messy Lead Intake &amp; Triage</h1>"
+app.include_router(dashboard_router)
+app.include_router(intake_router)
 
 
 @app.get("/api/health")
@@ -23,10 +20,10 @@ def health():
 @app.get("/api/health/db")
 def database_health():
     database_url = os.getenv("DATABASE_URL")
-
     if not database_url:
         raise HTTPException(
-            status_code=503, detail="Database connection is not configured"
+            status_code=503,
+            detail="Database connection is not configured",
         )
 
     try:
@@ -34,7 +31,8 @@ def database_health():
             connection.execute("SELECT 1").fetchone()
     except psycopg.Error:
         raise HTTPException(
-            status_code=503, detail="Database connection failed"
+            status_code=503,
+            detail="Database connection failed",
         ) from None
 
     return {"database": "ok"}
