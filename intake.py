@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -10,14 +11,13 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
+from extraction import extract_lead, fallback
+
 router = APIRouter()
 
 MAX_BODY_BYTES = 100 * 1024
 MAX_TEXT_LENGTH = 10_000
 SOURCES = {"email", "form", "dm", "transcript"}
-EXTRACTION_FIELDS = (
-    "contact_name", "email", "company_name", "company_domain", "budget"
-)
 
 
 def save_lead(source, raw_text, external_id):
@@ -25,49 +25,18 @@ def save_lead(source, raw_text, external_id):
     normalized = " ".join(normalized.split())
     content_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
+    database_url = os.environ["DATABASE_URL"]
     lead_id = str(uuid4())
-    extracted = dict.fromkeys(EXTRACTION_FIELDS)
-    extracted.update(
-        intent="UNKNOWN",
-        urgency="LOW",
-        summary="Pending automatic extraction",
-        confidence_score=0.0,
-        missing_fields=list(EXTRACTION_FIELDS),
-    )
-    enrichment = {
-        "domain_valid": False,
-        "is_free_email": False,
-        "website_live": False,
-        "website_status_code": None,
-        "website_title": None,
-        "enrichment_errors": ["Enrichment pending"],
-    }
-    reason = "Saved for review. Automatic extraction and enrichment are pending."
-    result = {
-        "lead_id": lead_id,
-        "status": "NEEDS_REVIEW",
-        "extracted": extracted,
-        "enrichment": enrichment,
-        "routing_reason": reason,
-    }
 
-    with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as db:
+    with psycopg.connect(database_url, connect_timeout=5) as db:
         inserted = db.execute(
             """
-            INSERT INTO leads (
-                id, source, raw_text, external_id, content_hash, status,
-                extracted_original, extracted_current, enrichment,
-                routing_reason, ingest_response
-            )
-            VALUES (%s, %s, %s, %s, %s, 'NEEDS_REVIEW', %s, %s, %s, %s, %s)
+            INSERT INTO leads (id, source, raw_text, external_id, content_hash, status)
+            VALUES (%s, %s, %s, %s, %s, 'PROCESSING')
             ON CONFLICT (content_hash) DO NOTHING
             RETURNING id
             """,
-            (
-                lead_id, source, raw_text, external_id, content_hash,
-                Jsonb(extracted), Jsonb(extracted), Jsonb(enrichment),
-                reason, Jsonb(result),
-            ),
+            (lead_id, source, raw_text, external_id, content_hash),
         ).fetchone()
 
         if inserted is None:
@@ -77,6 +46,7 @@ def save_lead(source, raw_text, external_id):
             ).fetchone()
             if existing is None:
                 return 503, {"error": "Please try again", "code": "not_available"}
+
             existing_id, original_response = existing
             if original_response is None:
                 return 202, {
@@ -84,6 +54,7 @@ def save_lead(source, raw_text, external_id):
                     "status": "PROCESSING",
                     "duplicate": True,
                 }
+
             return 200, {**original_response, "duplicate": True}
 
         db.execute(
@@ -91,9 +62,74 @@ def save_lead(source, raw_text, external_id):
             INSERT INTO lead_events (lead_id, step, level, detail)
             VALUES (%s, 'ingest.saved', 'ok', %s)
             """,
-            (lead_id, Jsonb({"source": source, "status": result["status"]})),
+            (lead_id, Jsonb({"source": source})),
         )
-        return 201, result
+
+    # Save the raw lead before requesting extraction.
+    try:
+        extraction = asyncio.run(extract_lead(raw_text))
+    except Exception:
+        extraction = fallback([
+            {"model": os.getenv("LLM_MODEL"), "outcome": "internal_error"}
+        ])
+
+    extracted = extraction.fields
+    enrichment = {
+        "domain_valid": False,
+        "is_free_email": False,
+        "website_live": False,
+        "website_status_code": None,
+        "website_title": None,
+        "enrichment_errors": ["Enrichment pending"],
+    }
+    reason = (
+        "Automatic extraction failed; needs human review."
+        if extraction.failed
+        else "Extraction validated; awaiting enrichment."
+    )
+    result = {
+        "lead_id": lead_id,
+        "status": "NEEDS_REVIEW",
+        "extracted": extracted,
+        "enrichment": enrichment,
+        "routing_reason": reason,
+    }
+
+    with psycopg.connect(database_url, connect_timeout=5) as db:
+        finalized = db.execute(
+            """
+            UPDATE leads
+            SET status = 'NEEDS_REVIEW',
+                extracted_original = %s,
+                extracted_current = %s,
+                extraction_meta = %s,
+                enrichment = %s,
+                routing_reason = %s,
+                ingest_response = %s,
+                updated_at = now()
+            WHERE id = %s AND status = 'PROCESSING'
+            RETURNING id
+            """,
+            (
+                Jsonb(extracted), Jsonb(extracted),
+                Jsonb({"extraction_failed": extraction.failed}),
+                Jsonb(enrichment), reason, Jsonb(result), lead_id,
+            ),
+        ).fetchone()
+        if finalized is None:
+            return 503, {"error": "Please try again", "code": "not_available"}
+
+        for attempt in extraction.attempts:
+            level = "ok" if attempt["outcome"] == "validated" else "warn"
+            db.execute(
+                """
+                INSERT INTO lead_events (lead_id, step, level, detail, duration_ms)
+                VALUES (%s, 'extraction.attempt', %s, %s, %s)
+                """,
+                (lead_id, level, Jsonb(attempt), attempt.get("duration_ms")),
+            )
+
+    return 201, result
 
 
 @router.post("/api/ingest")
@@ -122,7 +158,7 @@ async def ingest(request: Request):
             if char in "\n\t" or unicodedata.category(char) not in {"Cc", "Cs"}
         ).strip()
 
-    if not raw_text or not isinstance(raw_text, str):
+    if not isinstance(raw_text, str) or not raw_text:
         return JSONResponse(
             {"error": "raw_text must be a non-empty string", "code": "invalid_raw_text"},
             status_code=400,
@@ -144,8 +180,10 @@ async def ingest(request: Request):
         or any(unicodedata.category(char) in {"Cc", "Cs"} for char in external_id)
     ):
         return JSONResponse(
-            {"error": "external_id must be text up to 200 characters",
-             "code": "invalid_external_id"},
+            {
+                "error": "external_id must be text up to 200 characters",
+                "code": "invalid_external_id",
+            },
             status_code=400,
         )
 
