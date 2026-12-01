@@ -20,6 +20,7 @@ from email_check import (
     check_email_domain,
 )
 from extraction import OPTIONAL_FIELDS, extract_lead, fallback
+from routing import route_lead
 from website_check import (
     UnsafeWebsiteTarget,
     check_website,
@@ -219,27 +220,41 @@ def save_lead(source, raw_text, external_id):
             (lead_id, Jsonb({"source": source})),
         )
 
-    extraction, enrichment, enrichment_events = asyncio.run(analyze_lead(raw_text))
+    extraction, enrichment, processing_events = asyncio.run(analyze_lead(raw_text))
     extracted = extraction.fields
 
-    reason = (
-        "Automatic extraction failed; needs human review."
-        if extraction.failed
-        else "Extraction and enrichment recorded; awaiting routing."
+    status, reason = route_lead(
+        raw_text,
+        extracted,
+        enrichment,
+        extraction_failed=extraction.failed,
     )
+
     result = {
         "lead_id": lead_id,
-        "status": "NEEDS_REVIEW",
+        "status": status,
         "extracted": extracted,
         "enrichment": enrichment,
         "routing_reason": reason,
     }
 
+    processing_events.append((
+        "routing.decision",
+        "ok",
+        {
+            "status": status,
+            "reason": reason,
+            "intent": extracted["intent"],
+            "confidence_score": extracted["confidence_score"],
+        },
+        None,
+    ))
+
     with psycopg.connect(database_url, connect_timeout=5) as db:
         finalized = db.execute(
             """
             UPDATE leads
-            SET status = 'NEEDS_REVIEW',
+            SET status = %s,
                 extracted_original = %s,
                 extracted_current = %s,
                 extraction_meta = %s,
@@ -251,11 +266,17 @@ def save_lead(source, raw_text, external_id):
             RETURNING id
             """,
             (
-                Jsonb(extracted), Jsonb(extracted),
+                status,
+                Jsonb(extracted),
+                Jsonb(extracted),
                 Jsonb({"extraction_failed": extraction.failed}),
-                Jsonb(enrichment), reason, Jsonb(result), lead_id,
+                Jsonb(enrichment),
+                reason,
+                Jsonb(result),
+                lead_id,
             ),
         ).fetchone()
+
         if finalized is None:
             return 503, {"error": "Please try again", "code": "not_available"}
 
@@ -269,7 +290,7 @@ def save_lead(source, raw_text, external_id):
                 (lead_id, level, Jsonb(attempt), attempt.get("duration_ms")),
             )
 
-        for step, level, detail, duration_ms in enrichment_events:
+        for step, level, detail, duration_ms in processing_events:
             db.execute(
                 """
                 INSERT INTO lead_events (lead_id, step, level, detail, duration_ms)
