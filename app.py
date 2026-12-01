@@ -1,10 +1,13 @@
 import os
 
 import psycopg
+from intake import router
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 
 app = FastAPI()
+
+app.include_router(router)
 
 
 @app.get("/", response_class=HTMLResponse)
