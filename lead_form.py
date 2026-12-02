@@ -308,6 +308,7 @@ def show_add_lead_form():
                 <p id="lead-feedback" class="lead-feedback" role="status" aria-live="polite"></p>
             </form>
         </section>
+            {CSV_UPLOAD_SECTION}
     </main>
 
     <script type="application/json" id="sample-leads">{sample_json}</script>
@@ -316,3 +317,148 @@ def show_add_lead_form():
 </html>""",
         headers={"Cache-Control": "no-store"},
     )
+    
+CSV_UPLOAD_SECTION = """
+<section class="lead-form-panel" aria-labelledby="csv-heading">
+    <h2 id="csv-heading">Upload CSV</h2>
+    <p>
+        Upload up to 50 leads. Your CSV needs <code>source</code> and
+        <code>raw_text</code> columns. <code>external_id</code> is optional.
+    </p>
+
+    <form id="csv-upload-form">
+        <div>
+            <label for="csv-file">Choose a CSV file</label>
+            <input id="csv-file" type="file" accept=".csv,text/csv" required>
+        </div>
+        <button class="btn btn-submit" id="csv-submit" type="submit">
+            Upload CSV
+        </button>
+    </form>
+
+    <p id="csv-progress" class="lead-feedback" role="status"></p>
+    <ul id="csv-results" aria-label="CSV row results"></ul>
+</section>
+
+<script>
+(() => {
+    const form = document.querySelector("#csv-upload-form");
+    const fileInput = document.querySelector("#csv-file");
+    const submitButton = document.querySelector("#csv-submit");
+    const progress = document.querySelector("#csv-progress");
+    const results = document.querySelector("#csv-results");
+
+    function showProgress(state, message) {
+        progress.dataset.state = state;
+        progress.textContent = message;
+    }
+
+    function getError(body, fallback) {
+        return typeof body?.error === "string" ? body.error : fallback;
+    }
+
+    async function submitRow(row, item) {
+        const sendRow = () => fetch("/api/bulk/row", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                source: row.source,
+                raw_text: row.raw_text,
+                external_id: row.external_id
+            })
+        });
+
+        let response = await sendRow();
+
+        if (response.status === 429) {
+            const seconds = Number(response.headers.get("Retry-After")) || 60;
+            const wait = Math.min(60, Math.max(1, seconds));
+            item.textContent = `Row ${row.row}: Waiting ${wait} seconds to retry.`;
+            await new Promise(resolve => setTimeout(resolve, wait * 1000));
+            response = await sendRow();
+        }
+
+        const lead = await response.json().catch(() => null);
+        if (!response.ok || !lead?.lead_id || !lead?.status) {
+            throw new Error(getError(lead, "Could not process this lead."));
+        }
+
+        if (response.status === 202) {
+            return { kind: "pending", label: "Already processing" };
+        }
+
+        const status = lead.status.replaceAll("_", " ");
+        if (lead.duplicate) {
+            return { kind: "duplicate", label: `Already on file (${status})` };
+        }
+
+        return { kind: "saved", label: `Saved (${status})` };
+    }
+
+    form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+
+        const file = fileInput.files[0];
+        if (!file || submitButton.disabled) {
+            return;
+        }
+
+        submitButton.disabled = true;
+        fileInput.disabled = true;
+        form.setAttribute("aria-busy", "true");
+        results.replaceChildren();
+        showProgress("pending", "Checking the CSV file…");
+
+        try {
+            const response = await fetch("/api/bulk/parse", {
+                method: "POST",
+                headers: { "Content-Type": "text/csv" },
+                body: file
+            });
+
+            const batch = await response.json().catch(() => null);
+            if (!response.ok || !Array.isArray(batch?.rows)) {
+                throw new Error(getError(batch, "Could not read the CSV file."));
+            }
+
+            const counts = { saved: 0, duplicate: 0, pending: 0, failed: 0 };
+
+            for (const [index, row] of batch.rows.entries()) {
+                showProgress("pending", `Checking row ${index + 1} of ${batch.rows.length}…`);
+
+                const item = document.createElement("li");
+                results.append(item);
+
+                if (row.error) {
+                    item.textContent = `Row ${row.row}: ${row.error}`;
+                    counts.failed += 1;
+                    continue;
+                }
+
+                item.textContent = `Row ${row.row}: Processing…`;
+                try {
+                    const result = await submitRow(row, item);
+                    item.textContent = `Row ${row.row}: ${result.label}`;
+                    counts[result.kind] += 1;
+                } catch (error) {
+                    item.textContent = `Row ${row.row}: ${error.message}`;
+                    counts.failed += 1;
+                }
+            }
+
+            showProgress(
+                counts.failed ? "error" : "success",
+                `${counts.saved} saved, ${counts.duplicate} already on file, ` +
+                `${counts.pending} still processing, ${counts.failed} failed.`
+            );
+        } catch (error) {
+            showProgress("error", error.message);
+        } finally {
+            submitButton.disabled = false;
+            fileInput.disabled = false;
+            form.removeAttribute("aria-busy");
+        }
+    });
+})();
+</script>
+"""

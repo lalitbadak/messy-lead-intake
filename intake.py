@@ -321,6 +321,10 @@ async def ingest(request: Request):
             status_code=400,
         )
 
+    return await process_lead_data(data)
+
+
+async def process_lead_data(data):
     raw_text = data.get("raw_text") if isinstance(data, dict) else None
     if isinstance(raw_text, str):
         raw_text = "".join(
