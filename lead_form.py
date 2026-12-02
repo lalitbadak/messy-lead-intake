@@ -139,6 +139,12 @@ FORM_STYLES = """
     color: #7b2229;
 }
 
+.lead-feedback[data-state="partial"] {
+    border-color: #f0cf86;
+    background: #fff7e3;
+    color: #754f0b;
+}
+
 .lead-feedback[data-state="pending"] {
     border-color: var(--border);
     background: var(--bg);
@@ -203,9 +209,22 @@ form.addEventListener("submit", async (event) => {
         const result = await response.json().catch(() => null);
 
         if (!response.ok || !result || !result.lead_id || !result.status) {
-            const errorMessage = typeof result?.error === "string"
-                ? result.error
-                : "The app could not save the lead. Please try again.";
+            let errorMessage = "The app could not save the lead. Please try again.";
+
+            if (typeof result?.error === "string") {
+                errorMessage = result.error;
+            } else if (typeof result?.detail === "string") {
+                errorMessage = result.detail;
+            } else if (Array.isArray(result?.detail)) {
+                const messages = result.detail
+                    .map(issue => issue?.msg)
+                    .filter(message => typeof message === "string" && message.trim());
+
+                if (messages.length > 0) {
+                    errorMessage = messages.join(" ");
+                }
+            }
+
             showFeedback("error", errorMessage);
             return;
         }
@@ -446,8 +465,17 @@ CSV_UPLOAD_SECTION = """
                 }
             }
 
+                        const completed = counts.saved + counts.duplicate;
+            let summaryState = counts.pending > 0 ? "pending" : "success";
+
+            if (counts.failed > 0) {
+                summaryState = completed > 0 || counts.pending > 0
+                    ? "partial"
+                    : "error";
+            }
+
             showProgress(
-                counts.failed ? "error" : "success",
+                summaryState,
                 `${counts.saved} saved, ${counts.duplicate} already on file, ` +
                 `${counts.pending} still processing, ${counts.failed} failed.`
             );
