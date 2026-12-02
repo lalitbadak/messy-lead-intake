@@ -1,3 +1,4 @@
+import logging
 import os
 
 import psycopg
@@ -65,22 +66,78 @@ async def parse_csv_upload(request: Request):
     return JSONResponse({"rows": rows}, headers=NO_CACHE)
 
 
+CSV_LOCK_GROUP = 41821
+MAX_CONCURRENT_CSV_ROWS = 2
+
+logger = logging.getLogger(__name__)
+
+
+def acquire_csv_processing_slot():
+    connection = psycopg.connect(
+        os.environ["DATABASE_URL"],
+        connect_timeout=5,
+    )
+    acquired = False
+
+    try:
+        for slot in range(1, MAX_CONCURRENT_CSV_ROWS + 1):
+            row = connection.execute(
+                "SELECT pg_try_advisory_xact_lock(%s, %s)",
+                (CSV_LOCK_GROUP, slot),
+            ).fetchone()
+
+            if row and row[0]:
+                acquired = True
+                return connection
+
+        return None
+    finally:
+        if not acquired:
+            connection.close()
+
+
+def release_csv_processing_slot(connection):
+    try:
+        connection.rollback()
+    finally:
+        connection.close()
+
+
 @router.post("/api/bulk/row")
 async def submit_csv_row(request: Request):
+    connection = None
+
     try:
+        connection = await run_in_threadpool(acquire_csv_processing_slot)
+
+        if connection is None:
+            return JSONResponse(
+                {"error": "CSV processing is busy. Try again in a moment."},
+                status_code=429,
+                headers={**NO_CACHE, "Retry-After": "5"},
+            )
+
         slot_reserved = await run_in_threadpool(reserve_csv_row_slot)
+        if not slot_reserved:
+            return JSONResponse(
+                {"error": "The CSV processing limit was reached. Try again in a minute."},
+                status_code=429,
+                headers={**NO_CACHE, "Retry-After": "60"},
+            )
+
+        return await ingest(request)
+
     except (KeyError, psycopg.Error):
+        logger.exception("CSV row processing failed.")
         return JSONResponse(
             {"error": "CSV processing is temporarily unavailable. Try again shortly."},
             status_code=503,
             headers=NO_CACHE,
         )
 
-    if not slot_reserved:
-        return JSONResponse(
-            {"error": "The CSV processing limit was reached. Try again in a minute."},
-            status_code=429,
-            headers={**NO_CACHE, "Retry-After": "60"},
-        )
-
-    return await ingest(request)
+    finally:
+        if connection is not None:
+            try:
+                await run_in_threadpool(release_csv_processing_slot, connection)
+            except psycopg.Error:
+                logger.exception("Could not release the CSV processing slot cleanly.")
