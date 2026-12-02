@@ -135,11 +135,12 @@ OUTPUT SCHEMA
 
 
 def check_evidence(fields, raw_text):
-    text = raw_text.casefold()
+    text = " ".join(raw_text.casefold().split())
 
     for name in ("contact_name", "company_name", "company_domain", "budget"):
         value = (fields[name] or "").strip()
-        fields[name] = value if value and value.casefold() in text else None
+        evidence = " ".join(value.casefold().split())
+        fields[name] = value if evidence and evidence in text else None
 
     email_text = re.sub(r"\s*(?:\[at\]|\(at\))\s*", "@", raw_text, flags=re.I)
     email_text = re.sub(r"\s*\[dot\]\s*", ".", email_text, flags=re.I)
@@ -233,11 +234,16 @@ async def extract_lead(raw_text):
                 outcome = "network_error"
 
             except (ValueError, KeyError, IndexError, TypeError):
+                
                 outcome = "invalid_model_response"
-                messages.append({
-                    "role": "user",
-                    "content": "Try again. Return one JSON object matching the schema.",
-                })
+                messages[0] = {
+                    "role": "system",
+                    "content": (
+                        SYSTEM_PROMPT
+                        + "\n\nReturn exactly one JSON object matching the schema. "
+                        + "Include every required key."
+                    ),
+                }
 
             attempts.append({
                 "attempt": attempt,
