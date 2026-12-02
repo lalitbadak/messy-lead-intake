@@ -1,3 +1,5 @@
+import csv
+import io
 import math
 import os
 from datetime import timezone
@@ -6,7 +8,7 @@ from urllib.parse import urlencode
 
 import psycopg
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from psycopg.rows import dict_row
 
 router = APIRouter()
@@ -912,14 +914,8 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
     if status not in FILTERS:
         status = "ALL"
 
-    selected_status = None if status == "ALL" else status
     query = q.strip()[:120]
-
-    search_pattern = None
-    if query:
-        # Treat percent signs and underscores as literal text in search.
-        search_text = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        search_pattern = f"%{search_text}%"
+    where_sql, where_params = build_lead_filter(status, query)
 
     try:
         with psycopg.connect(
@@ -933,22 +929,7 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
             }
             counts["ALL"] = sum(counts.values())
 
-            where_sql = """
-                WHERE (%s::text IS NULL OR status = %s)
-                  AND (
-                      %s::text IS NULL
-                      OR source ILIKE %s ESCAPE '\\'
-                      OR COALESCE(routing_reason, '') ILIKE %s ESCAPE '\\'
-                      OR COALESCE(extracted_current->>'contact_name', '') ILIKE %s ESCAPE '\\'
-                      OR COALESCE(extracted_current->>'email', '') ILIKE %s ESCAPE '\\'
-                      OR COALESCE(extracted_current->>'company_name', '') ILIKE %s ESCAPE '\\'
-                      OR COALESCE(extracted_current->>'company_domain', '') ILIKE %s ESCAPE '\\'
-                      OR COALESCE(extracted_current->>'intent', '') ILIKE %s ESCAPE '\\'
-                  )
-            """
-            where_params = (selected_status, selected_status) + (search_pattern,) * 8
-
-            if search_pattern is not None:
+            if query:
                 total = db.execute(
                     f"SELECT count(*) AS total FROM leads {where_sql}",
                     where_params,
@@ -1028,6 +1009,15 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
 
     filter_caption = '<p class="filter-caption">All-time status totals</p>' if query else ""
 
+    export_params = {"status": status}
+    if query:
+        export_params["q"] = query
+
+    export_href = escape(
+        "/export/leads.csv?" + urlencode(export_params),
+        quote=True,
+    )
+
     html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1092,6 +1082,7 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
                 <h2 id="table-heading">{FILTERS[status]}</h2>
                 <div class="panel-meta">
                     {clear_link}
+                    <a class="btn" href="{export_href}">Export CSV</a>
                     <span>{range_text}</span>
                 </div>
             </div>
@@ -1131,3 +1122,106 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
 </html>"""
 
     return HTMLResponse(html, headers=NO_CACHE)
+
+def build_lead_filter(status, query):
+    selected_status = (status or "ALL").strip().upper()
+    cleaned_query = (query or "").strip()[:120]
+
+    clauses = []
+    params = []
+
+    if selected_status in FILTERS and selected_status != "ALL":
+        clauses.append("status = %s")
+        params.append(selected_status)
+
+    if cleaned_query:
+        search_text = (
+            cleaned_query.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        search_pattern = f"%{search_text}%"
+
+        search_columns = (
+            "source",
+            "COALESCE(routing_reason, '')",
+            "COALESCE(extracted_current->>'contact_name', '')",
+            "COALESCE(extracted_current->>'email', '')",
+            "COALESCE(extracted_current->>'company_name', '')",
+            "COALESCE(extracted_current->>'company_domain', '')",
+            "COALESCE(extracted_current->>'intent', '')",
+        )
+
+        search_clauses = []
+        for column in search_columns:
+            search_clauses.append(fr"{column} ILIKE %s ESCAPE E'\\'")
+            params.append(search_pattern)
+
+        clauses.append("(" + " OR ".join(search_clauses) + ")")
+
+    where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
+    return where_sql, tuple(params)
+
+def export_csv_cell(value):
+    if value is None:
+        return ""
+
+    text = str(value)
+    # Prefix formula-like text so spreadsheet apps display it as text.
+    if text.startswith(("\t", "\r", "\n")) or text.lstrip().startswith(
+        ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+    ):
+        return "'" + text
+
+    return text
+
+
+@router.get("/export/leads.csv")
+def export_leads_csv(status: str = "ALL", q: str = ""):
+    where_sql, params = build_lead_filter(status, q)
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, quoting=csv.QUOTE_ALL)
+    writer.writerow([
+        "lead_id", "received_at", "source", "contact_name", "email",
+        "company_name", "company_domain", "intent", "status", "routing_reason",
+    ])
+
+    try:
+        with psycopg.connect(
+            os.environ["DATABASE_URL"], connect_timeout=5
+        ) as db:
+            rows = db.execute(
+                f"""
+                SELECT id, created_at, source,
+                       extracted_current->>'contact_name',
+                       extracted_current->>'email',
+                       extracted_current->>'company_name',
+                       extracted_current->>'company_domain',
+                       extracted_current->>'intent',
+                       status, routing_reason
+                FROM leads
+                {where_sql}
+                ORDER BY created_at DESC, id DESC
+                """,
+                params,
+            )
+
+            for row in rows:
+                writer.writerow(export_csv_cell(value) for value in row)
+
+    except (KeyError, psycopg.Error):
+        return HTMLResponse(
+            '<h1>CSV export unavailable</h1><a href="/">Back to Dashboard</a>',
+            status_code=503,
+            headers=NO_CACHE,
+        )
+
+    return Response(
+        content=output.getvalue().encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={
+            **NO_CACHE,
+            "Content-Disposition": 'attachment; filename="leads.csv"',
+        },
+    )
