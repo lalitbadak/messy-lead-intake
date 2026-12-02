@@ -900,7 +900,9 @@ def render_row(row):
         f'<td class="company-cell">{display(row["company_name"])}</td>'
         f'<td class="intent-cell">{display(row["intent"])}</td>'
         f'<td><span class="badge {badge_class}">{status_icon}{status_label}</span></td>'
-        f'<td class="col-reason">{display(row["routing_reason"])}</td></tr>'
+        f'<td class="col-reason">{display(row["routing_reason"])}</td>'
+        f'<td><a href="/leads/{escape(str(row["id"]), quote=True)}">View Lead</a></td>'
+        "</tr>"
     )
 
 
@@ -1104,6 +1106,7 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
                             <th scope="col">Intent</th>
                             <th scope="col">Status</th>
                             <th scope="col">Routing Reason</th>
+                            <th scope="col">Details</th>
                         </tr>
                     </thead>
                     <tbody>{table_rows}</tbody>
