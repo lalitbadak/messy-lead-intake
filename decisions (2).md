@@ -1,0 +1,27 @@
+# Engineering Decisions
+
+## Architecture
+
+The dashboard, review UI, and FastAPI backend deploy together on Vercel, backed by Neon PostgreSQL via `psycopg`. Single-lead form submissions, bulk CSV uploads, and `POST /api/ingest` share one intake pipeline: validate and deduplicate input, persist the raw message first, extract structured fields with `deepseek-v4.1-flash:free` (via Token Harbor), run DNS/website verification, and route via deterministic Python rules (`AUTO_QUALIFIED`, `NEEDS_REVIEW`, `REJECTED`).
+
+Auditability is built into the schema: `lead_events` records every pipeline step, outcome, and duration; `extracted_original` remains immutable alongside human-edited `extracted_current`; and `webhook_deliveries` logs outbound `lead.auto_qualified` and `lead.approved` attempts (serialized with `SELECT ... FOR UPDATE` on the lead row) with manual retry.
+
+## Four Open Design Decisions
+
+**1. CSV concurrency and rate limits.** Stateless serverless functions cannot share in-memory semaphores or counters across instances. I enforced a global cap of **2 concurrent CSV rows** using PostgreSQL transaction-scoped advisory locks (`pg_try_advisory_xact_lock`)—which work safely under Neon transaction pooling and release automatically if a request crashes—paired with a shared database-backed limit of **50 row requests/minute** and a 50-row file cap. The browser submits rows individually, honors `429` responses via `Retry-After` (one retry), and isolates per-row failures so valid leads still commit. *Trade-off:* slower bulk throughput than an async worker pool, chosen to protect free-tier quotas and stay within serverless execution limits.
+
+**2. Deduplication.** Incoming `raw_text` is normalized for Unicode, case, and whitespace, then SHA-256 hashed behind a PostgreSQL `UNIQUE` constraint. This catches exact duplicates across channels (form, CSV, API) even when `source` changes and prevents race conditions under concurrent requests. Duplicate hits return `200 OK` (`duplicate: true`) with the existing `lead_id`—or `202 Accepted` while still `PROCESSING`—avoiding repeat LLM calls and duplicate webhooks. *Trade-off:* identical repeat text from a returning sender maps to the existing lead rather than opening a second record; `external_id` is stored optionally without replacing content hashing.
+
+**3. LLM reliability.** Model output is treated as untrusted. The prompt isolates `raw_text` inside a JSON envelope and separates `has_actionable_request` from `intent`. Responses must pass a strict Pydantic schema (`strict=True`, `extra="forbid"`, bounded `FiniteFloat`) plus a deterministic `check_evidence()` pass that nulls any extracted name, company, domain, budget, or email not grounded in `raw_text`. Extraction allows at most **2 attempts** (10s timeout each, bounded `429` retry up to 3s). If both fail, the saved lead fails closed to **Needs Review** with every attempt logged in `lead_events`.
+
+**4. API security and input hardening.** Provider keys and `DATABASE_URL` stay server-side, and `GET /api/settings/webhook` returns only `{configured: bool}` so destination tokens never leak publicly. Inbound JSON and CSV rows undergo strict schema and length checks, server-rendered HTML escapes all user text to prevent XSS, and dashboard search escapes SQL `LIKE` wildcards. Both website enrichment and outbound webhooks enforce SSRF protection (`validate_public_url`, a custom `PublicResolver` with `use_dns_cache=False`, `allow_redirects=False`, `trust_env=False`, and 5s timeouts) to block private/reserved IPs, redirect chains, and DNS rebinding. *Trade-off:* the dashboard and `/api/ingest` remain unauthenticated for frictionless demo evaluation.
+
+## One Real Bug Encountered and Fixed
+
+To prevent LLM hallucinations, `check_evidence()` checked whether each extracted field appeared as a case-insensitive substring of `raw_text`. During multiline CSV testing, a valid company name wrapped across a line break in the source message; the model extracted the clean single-line name, and the literal substring check falsely nulled it out. Normalizing whitespace runs on both sides before matching resolved the drop, and re-running the test confirmed both recovery from an invalid-JSON retry and retention of the company name.
+
+## With Two Additional Weeks
+
+- **Durable async pipeline & stuck-lead recovery:** Add a sweeper to move leads stranded in `PROCESSING` (after an interrupted serverless invocation) to `NEEDS_REVIEW`, and move extraction, enrichment, and webhook delivery onto a background queue with exponential backoff and dead-letter handling.
+- **Auth, signed webhooks & anti-spoofing:** Protect the dashboard, settings, and review routes behind authentication/RBAC; add API keys and per-client quotas to `/api/ingest`; sign outbound payloads with HMAC-SHA256; and prevent free-email leads from auto-qualifying by citing an unrelated public company's domain.
+- **Automated evaluation & load testing:** Build a labeled regression suite (prompt injections, ambiguous intents, provider failures) to track extraction accuracy and false-auto-qualify rates across model updates, and automate concurrent load tests against the 2-slot advisory lock and 50/min cap.
