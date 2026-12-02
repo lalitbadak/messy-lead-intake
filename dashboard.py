@@ -860,11 +860,13 @@ def render_breakdown(counts):
 def render_row(row):
     created_at = row["created_at"]
     date_text = None
+
     if created_at is not None:
         if created_at.utcoffset() is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
-            india_time = timezone(timedelta(hours=5, minutes=30), name="IST")
-            date_text = created_at.astimezone(india_time).strftime("%d %b %Y, %H:%M %Z")
+
+        india_time = timezone(timedelta(hours=5, minutes=30), name="IST")
+        date_text = created_at.astimezone(india_time).strftime("%d %b %Y, %H:%M %Z")
 
     source = (row["source"] or "").strip()
     source_icon = SOURCE_ICONS.get(source.lower(), SOURCE_ICONS["dm"])
