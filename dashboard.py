@@ -54,17 +54,15 @@ SOURCE_ICONS = {
     ),
 }
 
+CHECK_ICON = (
+    '<svg viewBox="0 0 14 14" aria-hidden="true">'
+    '<path d="M2.75 7.25 5.6 10.1 11.25 4.1"/>'
+    "</svg>"
+)
+
 STATUS_ICONS = {
-    "AUTO_QUALIFIED": (
-        '<svg viewBox="0 0 14 14" aria-hidden="true">'
-        '<path d="M2.75 7.25 5.6 10.1 11.25 4.1"/>'
-        "</svg>"
-    ),
-    "APPROVED": (
-        '<svg viewBox="0 0 14 14" aria-hidden="true">'
-        '<path d="M2.75 7.25 5.6 10.1 11.25 4.1"/>'
-        "</svg>"
-    ),
+    "AUTO_QUALIFIED": CHECK_ICON,
+    "APPROVED": CHECK_ICON,
     "NEEDS_REVIEW": (
         '<svg viewBox="0 0 14 14" aria-hidden="true">'
         '<path d="M5.1 5.15a1.95 1.95 0 1 1 2.9 1.7c-.65.38-1 .82-1 1.55v.35"/>'
@@ -749,6 +747,7 @@ tbody tr:hover {
         gap: 20px;
         padding: 24px;
     }
+
     .kpi-grid {
         grid-template-columns: repeat(3, minmax(0, 1fr));
     }
@@ -758,16 +757,20 @@ tbody tr:hover {
     .shell {
         width: calc(100% - 24px);
     }
+
     .topbar {
         flex-wrap: wrap;
         padding: 10px 0;
     }
+
     .divider {
         display: none;
     }
+
     .kpi-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
+
     .breakdown {
         grid-template-columns: 1fr;
         justify-items: start;
@@ -793,7 +796,7 @@ def build_url(status, page, query=""):
 
 
 def contact_initials(name):
-    parts = [part for part in name.split() if part]
+    parts = name.split()
     if not parts:
         return ""
     if len(parts) == 1:
@@ -808,10 +811,10 @@ def render_breakdown(counts):
 
     for key, label, color, radius in BREAKDOWN_ITEMS:
         count = counts.get(key, 0)
-        ratio = (count / total) if total else 0.0
-        pct = round(ratio * 100)
-        circ = 2 * math.pi * radius
-        dash = circ * ratio
+        ratio = count / total if total else 0.0
+        percentage = round(ratio * 100)
+        circumference = 2 * math.pi * radius
+        filled_length = circumference * ratio
 
         rings.append(
             f'<circle cx="70" cy="70" r="{radius}" fill="none" '
@@ -821,27 +824,27 @@ def render_breakdown(counts):
             rings.append(
                 f'<circle cx="70" cy="70" r="{radius}" fill="none" stroke="{color}" '
                 f'stroke-width="6.5" stroke-linecap="round" '
-                f'stroke-dasharray="{dash:.2f} {circ:.2f}" '
+                f'stroke-dasharray="{filled_length:.2f} {circumference:.2f}" '
                 'transform="rotate(-90 70 70)"/>'
             )
 
         rows.append(
             f'<div class="b-row {status_class(key)}">'
             f'<span class="b-label">{label} ({count})</span>'
-            f'<span class="b-track"><span class="b-fill" style="width: {pct}%"></span></span>'
-            f'<span class="b-pct">{pct}%</span>'
+            f'<span class="b-track"><span class="b-fill" style="width: {percentage}%"></span></span>'
+            f'<span class="b-pct">{percentage}%</span>'
             "</div>"
         )
 
     lead_word = "Lead" if total == 1 else "Leads"
-    aria_summary = escape(
+    chart_description = escape(
         ", ".join(f"{label}: {counts.get(key, 0)}" for key, label, _, _ in BREAKDOWN_ITEMS),
         quote=True,
     )
 
     return (
         '<section class="breakdown" aria-label="Routing breakdown">'
-        f'<svg class="rings" viewBox="0 0 140 140" role="img" aria-label="{aria_summary}">'
+        f'<svg class="rings" viewBox="0 0 140 140" role="img" aria-label="{chart_description}">'
         f'{"".join(rings)}'
         "</svg>"
         "<div>"
@@ -860,11 +863,11 @@ def render_row(row):
             created_at = created_at.replace(tzinfo=timezone.utc)
         date_text = created_at.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
 
-    source_raw = (row["source"] or "").strip()
-    source_icon = SOURCE_ICONS.get(source_raw.lower(), SOURCE_ICONS["dm"])
+    source = (row["source"] or "").strip()
+    source_icon = SOURCE_ICONS.get(source.lower(), SOURCE_ICONS["dm"])
     source_html = (
-        f'<span class="source-cell">{source_icon}{escape(source_raw, quote=True)}</span>'
-        if source_raw
+        f'<span class="source-cell">{source_icon}{escape(source, quote=True)}</span>'
+        if source
         else '<span class="muted-dash">—</span>'
     )
 
@@ -873,7 +876,7 @@ def render_row(row):
     if contact_name:
         initials = escape(contact_initials(contact_name), quote=True)
         contact_html = (
-            f'<span class="contact-cell">'
+            '<span class="contact-cell">'
             f'<span class="avatar" aria-hidden="true">{initials}</span>'
             f"{escape(contact_name, quote=True)}</span>"
         )
@@ -883,8 +886,11 @@ def render_row(row):
         contact_html = '<span class="muted-dash">—</span>'
 
     status = row["status"]
-    badge_cls = escape(status_class(status), quote=True)
-    status_label = FILTERS.get(status, status.replace("_", " ").title())
+    badge_class = escape(status_class(status), quote=True)
+    status_label = escape(
+        FILTERS.get(status, status.replace("_", " ").title()),
+        quote=True,
+    )
     status_icon = STATUS_ICONS.get(status, "")
 
     return (
@@ -893,7 +899,7 @@ def render_row(row):
         f"<td>{contact_html}</td>"
         f'<td class="company-cell">{display(row["company_name"])}</td>'
         f'<td class="intent-cell">{display(row["intent"])}</td>'
-        f'<td><span class="badge {badge_cls}">{status_icon}{escape(status_label, quote=True)}</span></td>'
+        f'<td><span class="badge {badge_class}">{status_icon}{status_label}</span></td>'
         f'<td class="col-reason">{display(row["routing_reason"])}</td></tr>'
     )
 
@@ -906,11 +912,12 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
 
     selected_status = None if status == "ALL" else status
     query = q.strip()[:120]
-    search_pattern = (
-        f"%{query.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')}%"
-        if query
-        else None
-    )
+
+    search_pattern = None
+    if query:
+        # Treat percent signs and underscores as literal text in search.
+        search_text = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        search_pattern = f"%{search_text}%"
 
     try:
         with psycopg.connect(
@@ -937,18 +944,7 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
                       OR COALESCE(extracted_current->>'intent', '') ILIKE %s ESCAPE '\\'
                   )
             """
-            where_params = (
-                selected_status,
-                selected_status,
-                search_pattern,
-                search_pattern,
-                search_pattern,
-                search_pattern,
-                search_pattern,
-                search_pattern,
-                search_pattern,
-                search_pattern,
-            )
+            where_params = (selected_status, selected_status) + (search_pattern,) * 8
 
             if search_pattern is not None:
                 total = db.execute(
@@ -987,30 +983,34 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
             headers=NO_CACHE,
         )
 
-    kpi_cards = []
+    status_cards = []
     for key, label in FILTERS.items():
         current = ' aria-current="page"' if key == status else ""
         count = counts.get(key, 0)
-        kpi_cards.append(
+        status_cards.append(
             f'<a class="kpi-card {status_class(key)}" href="{build_url(key, 1, query)}"{current}>'
             f'<span class="kpi-top"><span class="kpi-dot" aria-hidden="true"></span>{label}</span>'
-            f'<span class="kpi-bottom">'
+            '<span class="kpi-bottom">'
             f'<strong class="kpi-value">{count}</strong>'
             "</span></a>"
         )
 
     table_rows = "".join(render_row(row) for row in rows)
     if not table_rows:
-        empty_msg = (
+        empty_message = (
             "No leads match your current filter and search."
             if query
             else "No leads in this view."
         )
-        table_rows = f'<tr><td colspan="7" class="empty">{empty_msg}</td></tr>'
+        table_rows = f'<tr><td colspan="7" class="empty">{empty_message}</td></tr>'
 
-    first_row = (page - 1) * PAGE_SIZE + 1 if rows else 0
-    last_row = first_row + len(rows) - 1 if rows else 0
-    range_text = f"Showing {first_row}–{last_row} of {total}" if rows else "Showing 0 leads"
+    if rows:
+        first_row = (page - 1) * PAGE_SIZE + 1
+        last_row = first_row + len(rows) - 1
+        range_text = f"Showing {first_row}–{last_row} of {total}"
+    else:
+        range_text = "Showing 0 leads"
+
     clear_link = (
         f'<a class="clear-search" href="{build_url(status, 1)}">Clear search</a>'
         if query
@@ -1061,6 +1061,7 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
                 </form>
             </div>
             <div class="actions">
+                <a class="btn" href="/leads/new">Add Lead</a>
                 <a class="btn" href="{build_url(status, page, query)}">
                     <svg viewBox="0 0 16 16" aria-hidden="true">
                         <path d="M13 8a5 5 0 1 1-1.25-3.3M13 2.75v2.75h-2.75"/>
@@ -1081,7 +1082,7 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
         </section>
 
         {filter_caption}
-        <nav class="kpi-grid" aria-label="Filter leads by status">{"".join(kpi_cards)}</nav>
+        <nav class="kpi-grid" aria-label="Filter leads by status">{"".join(status_cards)}</nav>
 
         <section class="panel" aria-labelledby="table-heading">
             <div class="panel-head">
