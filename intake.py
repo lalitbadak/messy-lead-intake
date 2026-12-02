@@ -21,6 +21,7 @@ from email_check import (
 )
 from extraction import OPTIONAL_FIELDS, extract_lead, fallback
 from routing import route_lead
+from webhook_delivery import deliver_lead_webhook
 from website_check import (
     UnsafeWebsiteTarget,
     check_website,
@@ -370,5 +371,8 @@ async def process_lead_data(data):
             {"error": "Could not save the lead", "code": "database_unavailable"},
             status_code=503,
         )
+
+    if status == 201 and result.get("status") == "AUTO_QUALIFIED":
+        await deliver_lead_webhook(result["lead_id"])
 
     return JSONResponse(result, status_code=status)

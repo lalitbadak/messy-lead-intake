@@ -1,7 +1,9 @@
+import asyncio
 import json
 import os
 from datetime import timezone
 from html import escape
+from time import time
 from uuid import UUID
 
 import psycopg
@@ -17,6 +19,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from extraction import OPTIONAL_FIELDS
+from webhook_delivery import IN_PROGRESS, deliver_lead_webhook
 
 router = APIRouter()
 
@@ -169,6 +172,16 @@ def show_lead_detail(lead_id: UUID):
                 """,
                 (lead_id,),
             ).fetchall()
+            deliveries = db.execute(
+                """
+                SELECT event, attempt, url_masked, status_code, error,
+                       duration_ms, created_at
+                FROM webhook_deliveries
+                WHERE lead_id = %s
+                ORDER BY created_at DESC, id DESC
+                """,
+                (lead_id,),
+            ).fetchall()
     except (KeyError, psycopg.Error):
         return render_error(
             "Lead details unavailable",
@@ -215,6 +228,8 @@ def show_lead_detail(lead_id: UUID):
         </section>
        
         {render_review_form(lead)}
+        {render_webhook_deliveries(deliveries)}
+        {render_webhook_retry(lead["id"], deliveries)}
         <section class="panel detail-panel">
             <h2>Processing history</h2>
             {audit_html}
@@ -345,6 +360,9 @@ def review_lead(lead_id: UUID, review: LeadReview):
             status_code=503,
             detail="The review could not be saved. Please try again.",
         ) from None
+
+    if review.decision == "APPROVED":
+        asyncio.run(deliver_lead_webhook(lead_id))
 
     return {"lead_id": str(lead_id), "status": review.decision}
 
@@ -489,4 +507,124 @@ def render_review_form(lead):
             </form>
         </section>
         {REVIEW_SCRIPT}
+    """
+def render_webhook_deliveries(deliveries):
+    if not deliveries:
+        return """
+        <section class="panel detail-panel">
+            <h2>Webhook deliveries</h2>
+            <p>No webhook delivery attempts have been recorded for this lead.</p>
+        </section>
+        """
+
+    attempts = []
+    for delivery in deliveries:
+        status_code = delivery["status_code"]
+        http_status = f"HTTP {status_code}" if status_code is not None else "No HTTP response"
+
+        duration_ms = delivery["duration_ms"]
+        duration = f"{duration_ms} ms" if duration_ms is not None else "—"
+
+        error_html = (
+            f'<p>{safe_text(delivery["error"])}</p>'
+            if delivery["error"]
+            else ""
+        )
+
+        attempts.append(f"""
+            <article class="audit-event">
+                <strong>Attempt {safe_text(delivery["attempt"])} · {safe_text(http_status)}</strong>
+                <p>{safe_text(delivery["event"])} · {safe_text(delivery["url_masked"])}</p>
+                <p>{format_timestamp(delivery["created_at"])} · Duration: {safe_text(duration)}</p>
+                {error_html}
+            </article>
+        """)
+
+    return f"""
+        <section class="panel detail-panel">
+            <h2>Webhook deliveries</h2>
+            {"".join(attempts)}
+        </section>
+    """
+@router.post("/api/leads/{lead_id}/webhook/retry")
+async def retry_lead_webhook(lead_id: UUID):
+    try:
+        result = await deliver_lead_webhook(lead_id, retry=True)
+    except (KeyError, psycopg.Error):
+        raise HTTPException(
+            status_code=503,
+            detail="The retry could not be recorded. Refresh the lead before trying again.",
+            headers=NO_CACHE,
+        ) from None
+
+    if result is None:
+        raise HTTPException(
+            status_code=409,
+            detail="There is no failed webhook attempt available to retry.",
+            headers=NO_CACHE,
+        )
+
+    return {
+        "delivered": result.error is None,
+        "status_code": result.status_code,
+        "error": result.error,
+        "duration_ms": result.duration_ms,
+    }
+def render_webhook_retry(lead_id, deliveries):
+    if not deliveries:
+        return ""
+
+    latest = max(deliveries, key=lambda delivery: delivery["attempt"])
+    if not latest["error"]:
+        return ""
+
+    if (
+        latest["error"] == IN_PROGRESS
+        and time() - latest["created_at"].timestamp() < 30
+    ):
+        return ""
+
+    button_html = f"""
+        <section class="panel detail-panel">
+            <h2>Retry delivery</h2>
+            <button class="btn" id="retry-webhook" type="button"
+                    data-url="/api/leads/{safe_text(lead_id)}/webhook/retry">
+                Retry Webhook
+            </button>
+            <p id="retry-feedback" role="status"></p>
+        </section>
+    """
+
+    return button_html + """
+        <script>
+        (() => {
+            const button = document.querySelector("#retry-webhook");
+            const feedback = document.querySelector("#retry-feedback");
+
+            button.addEventListener("click", async () => {
+                button.disabled = true;
+                feedback.textContent = "Retrying webhook…";
+
+                try {
+                    const response = await fetch(button.dataset.url, {
+                        method: "POST"
+                    });
+
+                    if (response.ok) {
+                        window.location.reload();
+                        return;
+                    }
+
+                    const result = await response.json().catch(() => null);
+                    feedback.textContent = typeof result?.detail === "string"
+                        ? result.detail
+                        : "The retry could not be completed.";
+                } catch {
+                    feedback.textContent = "Could not reach the app. Please try again.";
+                }
+
+                button.disabled = false;
+            });
+        })();
+        </script>
     """
