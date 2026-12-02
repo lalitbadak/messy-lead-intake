@@ -229,7 +229,10 @@ def save_lead(source, raw_text, external_id):
         extracted,
         enrichment,
         extraction_failed=extraction.failed,
+        has_actionable_request=extraction.has_actionable_request,
     )
+
+    
 
     result = {
         "lead_id": lead_id,

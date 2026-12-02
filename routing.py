@@ -2,8 +2,6 @@ MIN_QUALIFYING_CONFIDENCE = 0.75
 MIN_READABLE_LETTERS = 10
 MIN_LETTER_RATIO = 0.40
 
-CONTACT_FIELDS = ("email", "company_name", "contact_name", "company_domain")
-
 
 def _has_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
@@ -26,10 +24,8 @@ def route_lead(
     enrichment: dict | None,
     *,
     extraction_failed: bool,
+    has_actionable_request: bool | None,
 ) -> tuple[str, str]:
-    if is_gibberish(raw_text):
-        return "REJECTED", "The message has too little readable text."
-
     if extraction_failed or not isinstance(extracted, dict):
         return "NEEDS_REVIEW", "Automatic extraction failed."
 
@@ -38,16 +34,17 @@ def route_lead(
     if intent == "SPAM":
         return "REJECTED", "The message was identified as spam."
 
-    if intent == "UNKNOWN" and not any(
-        _has_text(extracted.get(field)) for field in CONTACT_FIELDS
-    ):
+    if has_actionable_request is not True and is_gibberish(raw_text):
+        return "REJECTED", "The message has too little readable text."
+
+    if has_actionable_request is False:
         return "REJECTED", "No actionable business request was identified."
 
     if intent == "SUPPORT":
         return "NEEDS_REVIEW", "This is a customer support request."
 
-    if intent not in ("SALES", "PARTNERSHIP"):
-        return "NEEDS_REVIEW", "The business intent is unclear."
+    if has_actionable_request is None or intent not in ("SALES", "PARTNERSHIP"):
+        return "NEEDS_REVIEW", "The business request or intent is unclear."
 
     confidence = extracted.get("confidence_score")
     if type(confidence) not in (int, float) or not 0.0 <= confidence <= 1.0:
@@ -59,7 +56,6 @@ def route_lead(
             f"Extraction confidence is below {MIN_QUALIFYING_CONFIDENCE:.2f}.",
         )
 
-    # Extraction has already checked the email format and its presence in the message.
     if not _has_text(extracted.get("email")):
         return "NEEDS_REVIEW", "A contact email is missing."
 
