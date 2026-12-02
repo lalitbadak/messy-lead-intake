@@ -1064,6 +1064,7 @@ def show_dashboard(status: str = "ALL", page: int = 1, q: str = ""):
             </div>
             <div class="actions">
                 <a class="btn" href="/leads/new">Add Lead</a>
+                <a class="btn" href="/settings/webhook">Webhook Settings</a>
                 <a class="btn" href="{build_url(status, page, query)}">
                     <svg viewBox="0 0 16 16" aria-hidden="true">
                         <path d="M13 8a5 5 0 1 1-1.25-3.3M13 2.75v2.75h-2.75"/>
